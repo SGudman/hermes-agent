@@ -1,16 +1,16 @@
 """Lightweight internationalization (i18n) for Hermes static user-facing messages.
 
 Scope (thin slice, by design): only the highest-impact static strings shown
-to the user by Hermes itself -- approval prompts, a handful of gateway slash
-command replies, restart-drain notices.  Agent-generated output, log lines,
-error tracebacks, tool outputs, and slash-command descriptions all stay in
-English.
+to the user by Hermes itself -- approval prompts, Telegram-native interactive
+UI, a handful of gateway slash command replies, and restart-drain notices.
+Agent-generated output, log lines, error tracebacks, tool outputs, and command
+payloads all stay in English.
 
 Catalog files live under ``locales/<lang>.yaml`` at the repo root.  Each
 catalog is a flat dict keyed by dotted paths (e.g. ``approval.choose`` or
-``gateway.approval_expired``).  Missing keys fall back to English; if English
-is missing too, the key path itself is returned so a broken catalog never
-crashes the agent.
+``telegram_ui.model.select_provider``).  Missing keys fall back to English;
+if English is missing too, the key path itself is returned so a broken catalog
+never crashes the agent.
 
 Usage::
 
@@ -22,8 +22,9 @@ Usage::
 Language resolution order:
     1. Explicit ``lang=`` argument passed to :func:`t`
     2. ``HERMES_LANGUAGE`` environment variable (for tests / quick override)
-    3. ``display.language`` from config.yaml
-    4. ``"en"`` (baseline)
+    3. The current routed profile's context-local language
+    4. ``display.language`` from config.yaml
+    5. ``"en"`` (baseline)
 
 Supported languages: en, zh, zh-hant, ja, de, es, fr, tr, uk, af, ko, it, ga,
 pt, ru, hu, ar.  Unknown values fall back to en.
@@ -34,6 +35,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from contextvars import ContextVar, Token
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -86,6 +88,9 @@ _LANGUAGE_ALIASES: dict[str, str] = {
 
 _catalog_cache: dict[str, dict[str, str]] = {}
 _catalog_lock = threading.Lock()
+_language_scope: ContextVar[str | None] = ContextVar(
+    "hermes_i18n_language_scope", default=None
+)
 
 
 def _locales_dir() -> Path:
@@ -196,6 +201,11 @@ def _config_language_cached() -> str | None:
     ``reset_language_cache()`` clears this when config changes at runtime
     (e.g. after the setup wizard).
     """
+    return get_config_language()
+
+
+def get_config_language() -> str | None:
+    """Read ``display.language`` from the current Hermes home scope."""
     try:
         from hermes_cli.config import load_config_readonly
         cfg = load_config_readonly()
@@ -205,6 +215,20 @@ def _config_language_cached() -> str | None:
     except Exception as exc:
         logger.debug("Could not read display.language from config: %s", exc)
     return None
+
+
+def set_language_scope(lang: str | None) -> Token:
+    """Set a context-local language for one routed profile.
+
+    A profile without an explicit language is scoped to English instead of
+    inheriting another profile's process-level cached language.
+    """
+    return _language_scope.set(_normalize_lang(lang) if lang else DEFAULT_LANGUAGE)
+
+
+def reset_language_scope(token: Token) -> None:
+    """Restore the language scope that preceded ``set_language_scope``."""
+    _language_scope.reset(token)
 
 
 def reset_language_cache() -> None:
@@ -219,10 +243,13 @@ def reset_language_cache() -> None:
 
 
 def get_language() -> str:
-    """Resolve the active language using env > config > default order."""
+    """Resolve the active language using env > profile scope > config > default."""
     env_lang = os.environ.get("HERMES_LANGUAGE")
     if env_lang:
         return _normalize_lang(env_lang)
+    scoped_lang = _language_scope.get()
+    if scoped_lang:
+        return scoped_lang
     cfg_lang = _config_language_cached()
     if cfg_lang:
         return cfg_lang
@@ -278,5 +305,8 @@ __all__ = [
     "DEFAULT_LANGUAGE",
     "t",
     "get_language",
+    "get_config_language",
+    "set_language_scope",
+    "reset_language_scope",
     "reset_language_cache",
 ]

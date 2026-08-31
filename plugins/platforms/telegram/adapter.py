@@ -899,6 +899,54 @@ class TelegramAdapter(BasePlatformAdapter):
         # blow the gateway's connect timeout (#46298).
         self._post_connect_task: Optional[asyncio.Task] = None
 
+    def _telegram_ui_language(self) -> Optional[str]:
+        """Resolve UI language without inheriting another multiplex profile.
+
+        Normal gateway turns enter ``_profile_runtime_scope`` and use the
+        context-local i18n language. Telegram callback handlers run directly
+        on PTB's event loop, however, so a secondary adapter must resolve its
+        owner profile explicitly before rendering a toast or keyboard.
+        """
+        explicit = os.environ.get("HERMES_LANGUAGE", "").strip()
+        if explicit:
+            return explicit
+
+        owner_profile = getattr(self, "_owner_profile", None)
+        if not owner_profile:
+            return None
+
+        try:
+            from agent.i18n import get_config_language
+            from hermes_cli.profiles import get_profile_dir
+            from hermes_constants import (
+                reset_hermes_home_override,
+                set_hermes_home_override,
+            )
+
+            home_token = set_hermes_home_override(str(get_profile_dir(owner_profile)))
+            try:
+                # An unnamed language must not inherit the process-global cache.
+                return get_config_language() or "en"
+            finally:
+                reset_hermes_home_override(home_token)
+        except Exception:
+            logger.debug(
+                "[%s] Telegram UI language resolution failed for profile %s",
+                self.name,
+                owner_profile,
+                exc_info=True,
+            )
+            return "en"
+
+    def _telegram_ui_text(self, key: str, **kwargs: Any) -> str:
+        """Translate one Telegram-native UI string with profile-safe context."""
+        from agent.i18n import t
+
+        language = self._telegram_ui_language()
+        if language is None:
+            return t(f"telegram_ui.{key}", **kwargs)
+        return t(f"telegram_ui.{key}", lang=language, **kwargs)
+
     def _mark_connected(self) -> None:
         self._drop_delayed_deliveries = False
         super()._mark_connected()
@@ -6309,12 +6357,24 @@ class TelegramAdapter(BasePlatformAdapter):
         if not self._bot:
             return SendResult(success=False, error="Not connected")
         try:
-            default_hint = f" (default: {default})" if default else ""
-            text = self.format_message(f"⚕ *Update needs your input:*\n\n{prompt}{default_hint}")
+            default_hint = (
+                self._telegram_ui_text("update.default_hint", default=default)
+                if default
+                else ""
+            )
+            text = self.format_message(
+                f"{self._telegram_ui_text('update.heading')}\n\n{prompt}{default_hint}"
+            )
             keyboard = InlineKeyboardMarkup([
                 [
-                    InlineKeyboardButton("✓ Yes", callback_data="update_prompt:y"),
-                    InlineKeyboardButton("✗ No", callback_data="update_prompt:n"),
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("update.button_yes"),
+                        callback_data="update_prompt:y",
+                    ),
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("update.button_no"),
+                        callback_data="update_prompt:n",
+                    ),
                 ]
             ])
             thread_id = self._metadata_thread_id(metadata)
@@ -6339,7 +6399,8 @@ class TelegramAdapter(BasePlatformAdapter):
             logger.warning("[%s] send_update_prompt failed: %s", self.name, _redact_telegram_error_text(e))
             return SendResult(success=False, error=_redact_telegram_error_text(e))
 
-    # Template attrs for the shared _format_exec_approval core (HTML mode).
+    # Legacy template attrs retained for callers that inspect the class;
+    # runtime rendering uses the profile-local catalog below.
     _EA_HEADER = "⚠️ <b>Command Approval Required</b>\n\n"
     _EA_CODE_OPEN = "<pre>"
     _EA_CODE_CLOSE = "</pre>\n\n"
@@ -6348,6 +6409,30 @@ class TelegramAdapter(BasePlatformAdapter):
 
     def _ea_escape(self, text: str) -> str:
         return _html.escape(text)
+
+    def _format_exec_approval(
+        self,
+        command: str,
+        description: str = "dangerous command",
+        smart_denied: bool = False,
+    ) -> str:
+        """Render Telegram's HTML approval card with localized UI chrome.
+
+        Commands and reasons remain dynamic values and are HTML-escaped. The
+        callback protocol and the approval decision itself stay unchanged.
+        """
+        cmd_preview = self._truncate_preview(str(command or ""), self._EA_CMD_BUDGET)
+        text = (
+            self._telegram_ui_text("approval.header")
+            + self._EA_CODE_OPEN
+            + self._ea_escape(cmd_preview)
+            + self._EA_CODE_CLOSE
+            + self._telegram_ui_text("approval.reason_label")
+            + self._ea_escape(str(description or ""))
+        )
+        if smart_denied:
+            text += self._telegram_ui_text("approval.smart_deny")
+        return text
 
     async def send_exec_approval(
         self, chat_id: str, command: str, session_key: str,
@@ -6380,17 +6465,31 @@ class TelegramAdapter(BasePlatformAdapter):
             approval_id = next(self._approval_counter)
 
             buttons = [
-                InlineKeyboardButton("✅ Allow Once", callback_data=f"ea:once:{approval_id}")
+                InlineKeyboardButton(
+                    self._telegram_ui_text("approval.allow_once"),
+                    callback_data=f"ea:once:{approval_id}",
+                )
             ]
             if not smart_denied and allow_session:
                 buttons.append(
-                    InlineKeyboardButton("✅ Session", callback_data=f"ea:session:{approval_id}")
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("approval.allow_session"),
+                        callback_data=f"ea:session:{approval_id}",
+                    )
                 )
                 if allow_permanent:
                     buttons.append(
-                        InlineKeyboardButton("✅ Always", callback_data=f"ea:always:{approval_id}")
+                        InlineKeyboardButton(
+                            self._telegram_ui_text("approval.allow_always"),
+                            callback_data=f"ea:always:{approval_id}",
+                        )
                     )
-            buttons.append(InlineKeyboardButton("❌ Deny", callback_data=f"ea:deny:{approval_id}"))
+            buttons.append(
+                InlineKeyboardButton(
+                    self._telegram_ui_text("approval.deny"),
+                    callback_data=f"ea:deny:{approval_id}",
+                )
+            )
             # Pair into rows (2x2 for the full set) so labels stay readable on
             # mobile — a single 4-button row truncates to "Allo… / Ses… / …".
             rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
@@ -6438,11 +6537,20 @@ class TelegramAdapter(BasePlatformAdapter):
 
             keyboard = InlineKeyboardMarkup([
                 [
-                    InlineKeyboardButton("✅ Approve Once", callback_data=f"sc:once:{confirm_id}"),
-                    InlineKeyboardButton("🔒 Always Approve", callback_data=f"sc:always:{confirm_id}"),
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("slash_confirm.approve_once"),
+                        callback_data=f"sc:once:{confirm_id}",
+                    ),
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("slash_confirm.always_approve"),
+                        callback_data=f"sc:always:{confirm_id}",
+                    ),
                 ],
                 [
-                    InlineKeyboardButton("❌ Cancel", callback_data=f"sc:cancel:{confirm_id}"),
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("slash_confirm.cancel"),
+                        callback_data=f"sc:cancel:{confirm_id}",
+                    ),
                 ],
             ])
 
@@ -6531,7 +6639,7 @@ class TelegramAdapter(BasePlatformAdapter):
                     ])
                 rows.append([
                     InlineKeyboardButton(
-                        "✏️ Other (type answer)",
+                        self._telegram_ui_text("clarify.button_other"),
                         callback_data=f"cl:{clarify_id}:other",
                     )
                 ])
@@ -6584,12 +6692,13 @@ class TelegramAdapter(BasePlatformAdapter):
             keyboard, provider_page_info = self._build_provider_keyboard(providers, 0)
 
             provider_label = get_label(current_provider)
+            model_value = current_model or self._telegram_ui_text("model.unknown")
             text = self.format_message(
                 (
-                    f"⚙ *Model Configuration*\n\n"
-                    f"Current model: `{current_model or 'unknown'}`\n"
-                    f"Provider: {provider_label}\n\n"
-                    f"Select a provider:{provider_page_info}"
+                    f"{self._telegram_ui_text('model.header')}\n\n"
+                    f"{self._telegram_ui_text('model.current_model', model=model_value)}\n"
+                    f"{self._telegram_ui_text('model.provider', provider=provider_label)}\n\n"
+                    f"{self._telegram_ui_text('model.select_provider')}{provider_page_info}"
                 )
             )
 
@@ -6698,7 +6807,7 @@ class TelegramAdapter(BasePlatformAdapter):
         """Handle choice picker button taps (cp:<index>)."""
         state = self._choice_picker_state.get(chat_id)
         if not state:
-            await query.answer(text="Picker expired — run the command again.")
+            await query.answer(text=self._telegram_ui_text("choice.expired"))
             return
 
         # Same authorization gate as approval buttons: unauthorized users in a
@@ -6713,26 +6822,28 @@ class TelegramAdapter(BasePlatformAdapter):
             thread_id=str(getattr(query_message, "message_thread_id", None)) if getattr(query_message, "message_thread_id", None) is not None else None,
             user_name=getattr(query.from_user, "first_name", None),
         ):
-            await query.answer(text="⛔ You are not authorized to change this setting.")
+            await query.answer(text=self._telegram_ui_text("choice.unauthorized"))
             return
 
         try:
             idx = int(data[3:])
             choice = state["choices"][idx]
         except (ValueError, IndexError):
-            await query.answer(text="Invalid selection.")
+            await query.answer(text=self._telegram_ui_text("choice.invalid_selection"))
             return
 
         callback = state.get("on_choice_selected")
         if not callback:
-            await query.answer(text="Picker expired.")
+            await query.answer(text=self._telegram_ui_text("choice.expired_short"))
             return
 
         try:
             result_text = await callback(chat_id, str(choice.get("value") or ""))
         except Exception as exc:
             logger.error("Choice picker selection failed: %s", exc)
-            result_text = f"Error applying selection: {exc}"
+            result_text = self._telegram_ui_text(
+                "choice.apply_error", error=str(exc)
+            )
 
         try:
             await query.edit_message_text(
@@ -6809,13 +6920,25 @@ class TelegramAdapter(BasePlatformAdapter):
         if total_pages > 1:
             nav: list = []
             if page > 0:
-                nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"mpv:{page - 1}"))
+                nav.append(
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("model.prev"),
+                        callback_data=f"mpv:{page - 1}",
+                    )
+                )
             nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="mx:noop"))
             if page < total_pages - 1:
-                nav.append(InlineKeyboardButton("Next ▶", callback_data=f"mpv:{page + 1}"))
+                nav.append(
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("model.next"),
+                        callback_data=f"mpv:{page + 1}",
+                    )
+                )
             rows.append(nav)
 
-        rows.append([InlineKeyboardButton("✗ Cancel", callback_data="mx")])
+        rows.append([
+            InlineKeyboardButton(self._telegram_ui_text("model.cancel"), callback_data="mx")
+        ])
 
         return InlineKeyboardMarkup(rows), page_meta["page_info"]
 
@@ -6844,15 +6967,25 @@ class TelegramAdapter(BasePlatformAdapter):
         if total_pages > 1:
             nav: list = []
             if page > 0:
-                nav.append(InlineKeyboardButton("◀ Prev", callback_data=f"mg:{page - 1}"))
+                nav.append(
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("model.prev"),
+                        callback_data=f"mg:{page - 1}",
+                    )
+                )
             nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="mx:noop"))
             if page < total_pages - 1:
-                nav.append(InlineKeyboardButton("Next ▶", callback_data=f"mg:{page + 1}"))
+                nav.append(
+                    InlineKeyboardButton(
+                        self._telegram_ui_text("model.next"),
+                        callback_data=f"mg:{page + 1}",
+                    )
+                )
             rows.append(nav)
 
         rows.append([
-            InlineKeyboardButton("◀ Back", callback_data="mb"),
-            InlineKeyboardButton("✗ Cancel", callback_data="mx"),
+            InlineKeyboardButton(self._telegram_ui_text("model.back"), callback_data="mb"),
+            InlineKeyboardButton(self._telegram_ui_text("model.cancel"), callback_data="mx"),
         ])
 
         return InlineKeyboardMarkup(rows), page_meta["page_info"]
@@ -6863,7 +6996,7 @@ class TelegramAdapter(BasePlatformAdapter):
         """Handle model picker inline keyboard callbacks (mp:/mm:/mc:/mb:/mx:/mg:)."""
         state = self._model_picker_state.get(chat_id)
         if not state:
-            await query.answer(text="Picker expired — use /model again.")
+            await query.answer(text=self._telegram_ui_text("model.picker_expired"))
             return
 
         try:
@@ -6880,7 +7013,7 @@ class TelegramAdapter(BasePlatformAdapter):
                 None,
             )
             if not provider:
-                await query.answer(text="Provider not found.")
+                await query.answer(text=self._telegram_ui_text("model.provider_not_found"))
                 return
 
             models = provider.get("models", [])
@@ -6894,14 +7027,18 @@ class TelegramAdapter(BasePlatformAdapter):
             pname = provider.get("name", provider_slug)
             total = provider.get("total_models", len(models))
             shown = len(models)
-            extra = f"\n_{total - shown} more available — type `/model <name>` directly_" if total > shown else ""
+            extra = (
+                self._telegram_ui_text("model.more_available", count=total - shown)
+                if total > shown
+                else ""
+            )
 
             await query.edit_message_text(
                 text=self.format_message(
                     (
-                        f"⚙ *Model Configuration*\n\n"
-                        f"Provider: *{pname}*{page_info}\n"
-                        f"Select a model:{extra}"
+                        f"{self._telegram_ui_text('model.header')}\n\n"
+                        f"{self._telegram_ui_text('model.provider', provider=f'*{pname}*')}{page_info}\n"
+                        f"{self._telegram_ui_text('model.select_model')}{extra}"
                     )
                 ),
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -6914,7 +7051,7 @@ class TelegramAdapter(BasePlatformAdapter):
             try:
                 page = int(data[3:])
             except ValueError:
-                await query.answer(text="Invalid page.")
+                await query.answer(text=self._telegram_ui_text("model.invalid_page"))
                 return
 
             models = state.get("model_list", [])
@@ -6930,14 +7067,18 @@ class TelegramAdapter(BasePlatformAdapter):
             )
             total = provider.get("total_models", len(models)) if provider else len(models)
             shown = len(models)
-            extra = f"\n_{total - shown} more available — type `/model <name>` directly_" if total > shown else ""
+            extra = (
+                self._telegram_ui_text("model.more_available", count=total - shown)
+                if total > shown
+                else ""
+            )
 
             await query.edit_message_text(
                 text=self.format_message(
                     (
-                        f"⚙ *Model Configuration*\n\n"
-                        f"Provider: *{pname}*{page_info}\n"
-                        f"Select a model:{extra}"
+                        f"{self._telegram_ui_text('model.header')}\n\n"
+                        f"{self._telegram_ui_text('model.provider', provider=f'*{pname}*')}{page_info}\n"
+                        f"{self._telegram_ui_text('model.select_model')}{extra}"
                     )
                 ),
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -6950,7 +7091,7 @@ class TelegramAdapter(BasePlatformAdapter):
             try:
                 page = int(data[4:])
             except ValueError:
-                await query.answer(text="Invalid page.")
+                await query.answer(text=self._telegram_ui_text("model.invalid_page"))
                 return
 
             state["provider_page"] = page
@@ -6963,13 +7104,14 @@ class TelegramAdapter(BasePlatformAdapter):
             except Exception:
                 provider_label = state["current_provider"]
 
+            model_value = state["current_model"] or self._telegram_ui_text("model.unknown")
             await query.edit_message_text(
                 text=self.format_message(
                     (
-                        f"⚙ *Model Configuration*\n\n"
-                        f"Current model: `{state['current_model'] or 'unknown'}`\n"
-                        f"Provider: {provider_label}\n\n"
-                        f"Select a provider:{provider_page_info}"
+                        f"{self._telegram_ui_text('model.header')}\n\n"
+                        f"{self._telegram_ui_text('model.current_model', model=model_value)}\n"
+                        f"{self._telegram_ui_text('model.provider', provider=provider_label)}\n\n"
+                        f"{self._telegram_ui_text('model.select_provider')}{provider_page_info}"
                     )
                 ),
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -6982,12 +7124,12 @@ class TelegramAdapter(BasePlatformAdapter):
             try:
                 idx = int(data[3:])
             except ValueError:
-                await query.answer(text="Invalid selection.")
+                await query.answer(text=self._telegram_ui_text("model.invalid_selection"))
                 return
 
             model_list = state.get("model_list", [])
             if idx < 0 or idx >= len(model_list):
-                await query.answer(text="Invalid model index.")
+                await query.answer(text=self._telegram_ui_text("model.invalid_model_index"))
                 return
 
             model_id = model_list[idx]
@@ -6995,7 +7137,7 @@ class TelegramAdapter(BasePlatformAdapter):
             callback = state.get("on_model_selected")
 
             if not callback:
-                await query.answer(text="Picker expired.")
+                await query.answer(text=self._telegram_ui_text("model.picker_expired"))
                 return
 
             switch_failed = False
@@ -7003,7 +7145,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 result_text = await callback(chat_id, model_id, provider_slug)
             except Exception as exc:
                 logger.error("Model picker switch failed: %s", exc)
-                result_text = f"Error switching model: {exc}"
+                result_text = self._telegram_ui_text(
+                    "model.switch_error", error=str(exc)
+                )
                 switch_failed = True
 
             try:
@@ -7022,7 +7166,11 @@ class TelegramAdapter(BasePlatformAdapter):
                 except Exception:
                     pass
             await query.answer(
-                text="Switch failed." if switch_failed else "Model switched!"
+                text=(
+                    self._telegram_ui_text("model.switch_failed")
+                    if switch_failed
+                    else self._telegram_ui_text("model.switched")
+                )
             )
             self._model_picker_state.pop(chat_id, None)
 
@@ -7031,12 +7179,12 @@ class TelegramAdapter(BasePlatformAdapter):
             try:
                 idx = int(data[3:])
             except ValueError:
-                await query.answer(text="Invalid selection.")
+                await query.answer(text=self._telegram_ui_text("model.invalid_selection"))
                 return
 
             model_list = state.get("model_list", [])
             if idx < 0 or idx >= len(model_list):
-                await query.answer(text="Invalid model index.")
+                await query.answer(text=self._telegram_ui_text("model.invalid_model_index"))
                 return
 
             model_id = model_list[idx]
@@ -7044,7 +7192,7 @@ class TelegramAdapter(BasePlatformAdapter):
             callback = state.get("on_model_selected")
 
             if not callback:
-                await query.answer(text="Picker expired.")
+                await query.answer(text=self._telegram_ui_text("model.picker_expired"))
                 return
 
             try:
@@ -7061,10 +7209,15 @@ class TelegramAdapter(BasePlatformAdapter):
                 warning = None
             if warning is not None:
                 keyboard = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("Switch anyway", callback_data=f"mc:{idx}")],
                     [
-                        InlineKeyboardButton("◀ Back", callback_data="mb"),
-                        InlineKeyboardButton("✗ Cancel", callback_data="mx"),
+                        InlineKeyboardButton(
+                            self._telegram_ui_text("model.switch_anyway"),
+                            callback_data=f"mc:{idx}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(self._telegram_ui_text("model.back"), callback_data="mb"),
+                        InlineKeyboardButton(self._telegram_ui_text("model.cancel"), callback_data="mx"),
                     ],
                 ])
                 await query.edit_message_text(
@@ -7074,7 +7227,7 @@ class TelegramAdapter(BasePlatformAdapter):
                     parse_mode=ParseMode.MARKDOWN_V2,
                     reply_markup=keyboard,
                 )
-                await query.answer(text="Confirm model selection")
+                await query.answer(text=self._telegram_ui_text("model.confirm_selection"))
                 return
 
             switch_failed = False
@@ -7082,7 +7235,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 result_text = await callback(chat_id, model_id, provider_slug)
             except Exception as exc:
                 logger.error("Model picker switch failed: %s", exc)
-                result_text = f"Error switching model: {exc}"
+                result_text = self._telegram_ui_text(
+                    "model.switch_error", error=str(exc)
+                )
                 switch_failed = True
 
             # Edit message to show confirmation, remove buttons
@@ -7103,7 +7258,11 @@ class TelegramAdapter(BasePlatformAdapter):
                 except Exception:
                     pass
             await query.answer(
-                text="Switch failed." if switch_failed else "Model switched!"
+                text=(
+                    self._telegram_ui_text("model.switch_failed")
+                    if switch_failed
+                    else self._telegram_ui_text("model.switched")
+                )
             )
 
             # Clean up state
@@ -7121,7 +7280,7 @@ class TelegramAdapter(BasePlatformAdapter):
             by_slug = {p["slug"]: p for p in state["providers"]}
             members = [by_slug[m] for m in member_slugs if m in by_slug]
             if not members:
-                await query.answer(text="Group not found.")
+                await query.answer(text=self._telegram_ui_text("model.group_not_found"))
                 return
 
             buttons = []
@@ -7135,17 +7294,17 @@ class TelegramAdapter(BasePlatformAdapter):
                 )
             rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
             rows.append([
-                InlineKeyboardButton("◀ Back", callback_data="mb"),
-                InlineKeyboardButton("✗ Cancel", callback_data="mx"),
+                InlineKeyboardButton(self._telegram_ui_text("model.back"), callback_data="mb"),
+                InlineKeyboardButton(self._telegram_ui_text("model.cancel"), callback_data="mx"),
             ])
             keyboard = InlineKeyboardMarkup(rows)
 
             await query.edit_message_text(
                 text=self.format_message(
                     (
-                        f"⚙ *Model Configuration*\n\n"
-                        f"Provider family: *{_label or group_id}*\n\n"
-                        f"Select a provider:"
+                        f"{self._telegram_ui_text('model.header')}\n\n"
+                        f"{self._telegram_ui_text('model.provider_family', provider=_label or group_id)}\n\n"
+                        f"{self._telegram_ui_text('model.select_provider')}"
                     )
                 ),
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -7165,13 +7324,14 @@ class TelegramAdapter(BasePlatformAdapter):
             except Exception:
                 provider_label = state["current_provider"]
 
+            model_value = state["current_model"] or self._telegram_ui_text("model.unknown")
             await query.edit_message_text(
                 text=self.format_message(
                     (
-                        f"⚙ *Model Configuration*\n\n"
-                        f"Current model: `{state['current_model'] or 'unknown'}`\n"
-                        f"Provider: {provider_label}\n\n"
-                        f"Select a provider:{provider_page_info}"
+                        f"{self._telegram_ui_text('model.header')}\n\n"
+                        f"{self._telegram_ui_text('model.current_model', model=model_value)}\n"
+                        f"{self._telegram_ui_text('model.provider', provider=provider_label)}\n\n"
+                        f"{self._telegram_ui_text('model.select_provider')}{provider_page_info}"
                     )
                 ),
                 parse_mode=ParseMode.MARKDOWN_V2,
@@ -7183,7 +7343,7 @@ class TelegramAdapter(BasePlatformAdapter):
             # --- Cancel ---
             self._model_picker_state.pop(chat_id, None)
             await query.edit_message_text(
-                text="Model selection cancelled.",
+                text=self._telegram_ui_text("model.cancelled"),
                 reply_markup=None,
             )
             await query.answer()
@@ -7202,14 +7362,14 @@ class TelegramAdapter(BasePlatformAdapter):
         agent never receives.
         """
         try:
-            await query.answer(text="⚠️ This prompt expired — please /retry.")
+            await query.answer(text=self._telegram_ui_text("clarify.expired_toast"))
         except Exception:
             pass
         try:
             await query.edit_message_text(
-                text=(
-                    f"❓ {_html.escape(query.message.text or '')}\n\n"
-                    "<i>⚠️ This question expired or the session reset — please /retry.</i>"
+                text=self._telegram_ui_text(
+                    "clarify.expired_message",
+                    question=_html.escape(str(query.message.text or "")),
                 ),
                 parse_mode=ParseMode.HTML,
                 reply_markup=None,
@@ -7353,7 +7513,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 try:
                     approval_id = int(parts[2])
                 except (ValueError, IndexError):
-                    await query.answer(text="Invalid approval data.")
+                    await query.answer(
+                        text=self._telegram_ui_text("approval.callback_invalid")
+                    )
                     return
 
                 # Only authorized users may click approval buttons.
@@ -7365,15 +7527,22 @@ class TelegramAdapter(BasePlatformAdapter):
                     thread_id=str(query_thread_id) if query_thread_id is not None else None,
                     user_name=query_user_name,
                 ):
-                    await query.answer(text="⛔ You are not authorized to approve commands.")
+                    await query.answer(
+                        text=self._telegram_ui_text("approval.callback_unauthorized")
+                    )
                     return
 
                 session_key = self._approval_state.pop(approval_id, None)
                 if not session_key:
-                    await query.answer(text="This approval has already been resolved.")
+                    await query.answer(
+                        text=self._telegram_ui_text("approval.callback_resolved")
+                    )
                     return
 
-                user_display = getattr(query.from_user, "first_name", "User")
+                user_display = (
+                    getattr(query.from_user, "first_name", None)
+                    or self._telegram_ui_text("approval.default_user")
+                )
 
                 # Resolve the approval FIRST — unblocks the agent thread.
                 # Rendering happens after so the message reflects what
@@ -7395,18 +7564,21 @@ class TelegramAdapter(BasePlatformAdapter):
                 if count:
                     # Map choice to human-readable label
                     label_map = {
-                        "once": "✅ Approved once",
-                        "session": "✅ Approved for session",
-                        "always": "✅ Approved permanently",
-                        "deny": "❌ Denied",
+                        "once": self._telegram_ui_text("approval.approved_once"),
+                        "session": self._telegram_ui_text("approval.approved_session"),
+                        "always": self._telegram_ui_text("approval.approved_always"),
+                        "deny": self._telegram_ui_text("approval.denied"),
                     }
-                    label = label_map.get(choice, "Resolved")
-                    edit_text = f"{label} by {user_display}"
+                    label = label_map.get(
+                        choice, self._telegram_ui_text("approval.resolved")
+                    )
+                    edit_text = self._telegram_ui_text(
+                        "approval.resolved_by", label=label, user=user_display
+                    )
                 else:
-                    label = "⌛ Approval expired"
-                    edit_text = (
-                        f"{label} — no command was waiting. "
-                        f"It already timed out (and was denied) or was resolved elsewhere."
+                    label = self._telegram_ui_text("approval.expired")
+                    edit_text = self._telegram_ui_text(
+                        "approval.expired_detail", label=label
                     )
 
                 await query.answer(text=label)
@@ -7445,27 +7617,42 @@ class TelegramAdapter(BasePlatformAdapter):
                     thread_id=str(query_thread_id) if query_thread_id is not None else None,
                     user_name=query_user_name,
                 ):
-                    await query.answer(text="⛔ You are not authorized to answer this prompt.")
+                    await query.answer(
+                        text=self._telegram_ui_text("slash_confirm.callback_unauthorized")
+                    )
                     return
 
                 session_key = self._slash_confirm_state.pop(confirm_id, None)
                 if not session_key:
-                    await query.answer(text="This prompt has already been resolved.")
+                    await query.answer(
+                        text=self._telegram_ui_text("slash_confirm.callback_resolved")
+                    )
                     return
 
                 label_map = {
-                    "once": "✅ Approved once",
-                    "always": "🔒 Always approve",
-                    "cancel": "❌ Cancelled",
+                    "once": self._telegram_ui_text("slash_confirm.approved_once"),
+                    "always": self._telegram_ui_text("slash_confirm.always_approved"),
+                    "cancel": self._telegram_ui_text("slash_confirm.cancelled"),
                 }
-                user_display = getattr(query.from_user, "first_name", "User")
-                label = label_map.get(choice, "Resolved")
+                user_display = (
+                    getattr(query.from_user, "first_name", None)
+                    or self._telegram_ui_text("slash_confirm.default_user")
+                )
+                label = label_map.get(
+                    choice, self._telegram_ui_text("slash_confirm.resolved")
+                )
 
                 await query.answer(text=label)
 
                 try:
                     await query.edit_message_text(
-                        text=self.format_message(f"{label} by {user_display}"),
+                        text=self.format_message(
+                            self._telegram_ui_text(
+                                "slash_confirm.resolved_by",
+                                label=label,
+                                user=user_display,
+                            )
+                        ),
                         parse_mode=ParseMode.MARKDOWN_V2,
                         reply_markup=None,
                     )
@@ -7545,15 +7732,22 @@ class TelegramAdapter(BasePlatformAdapter):
                     thread_id=str(query_thread_id) if query_thread_id is not None else None,
                     user_name=query_user_name,
                 ):
-                    await query.answer(text="⛔ You are not authorized to answer this prompt.")
+                    await query.answer(
+                        text=self._telegram_ui_text("clarify.callback_unauthorized")
+                    )
                     return
 
                 session_key = self._clarify_state.get(clarify_id)
                 if not session_key:
-                    await query.answer(text="This prompt has already been resolved.")
+                    await query.answer(
+                        text=self._telegram_ui_text("clarify.callback_resolved")
+                    )
                     return
 
-                user_display = getattr(query.from_user, "first_name", "User")
+                user_display = (
+                    getattr(query.from_user, "first_name", None)
+                    or self._telegram_ui_text("clarify.default_user")
+                )
 
                 if choice_token == "other":
                     # Flip into text-capture mode and tell the user to type
@@ -7576,10 +7770,16 @@ class TelegramAdapter(BasePlatformAdapter):
                         await self._notify_clarify_expired(query, user_display)
                         return
 
-                    await query.answer(text="✏️ Type your answer in the chat.")
+                    await query.answer(
+                        text=self._telegram_ui_text("clarify.button_type_answer")
+                    )
                     try:
                         await query.edit_message_text(
-                            text=f"❓ {query.message.text or ''}\n\n<i>Awaiting typed response from {_html.escape(user_display)}…</i>",
+                            text=self._telegram_ui_text(
+                                "clarify.awaiting",
+                                question=_html.escape(str(query.message.text or "")),
+                                user=_html.escape(str(user_display)),
+                            ),
                             parse_mode=ParseMode.HTML,
                             reply_markup=None,
                         )
@@ -7591,7 +7791,9 @@ class TelegramAdapter(BasePlatformAdapter):
                 try:
                     idx = int(choice_token)
                 except (ValueError, TypeError):
-                    await query.answer(text="Invalid choice.")
+                    await query.answer(
+                        text=self._telegram_ui_text("clarify.invalid_choice")
+                    )
                     return
 
                 # Look up the choice text from the entry registered in the
@@ -7622,10 +7824,20 @@ class TelegramAdapter(BasePlatformAdapter):
                     resolved = False
 
                 if resolved:
-                    await query.answer(text=f"✓ {resolved_text[:60]}")
+                    await query.answer(
+                        text=self._telegram_ui_text(
+                            "clarify.selected_toast",
+                            choice=str(resolved_text)[:60],
+                        )
+                    )
                     try:
                         await query.edit_message_text(
-                            text=f"❓ {_html.escape(query.message.text or '')}\n\n<b>{_html.escape(user_display)}:</b> {_html.escape(resolved_text)}",
+                            text=self._telegram_ui_text(
+                                "clarify.selected_message",
+                                question=_html.escape(str(query.message.text or "")),
+                                user=_html.escape(str(user_display)),
+                                choice=_html.escape(str(resolved_text)),
+                            ),
                             parse_mode=ParseMode.HTML,
                             reply_markup=None,
                         )
@@ -7658,14 +7870,22 @@ class TelegramAdapter(BasePlatformAdapter):
             thread_id=str(query_thread_id) if query_thread_id is not None else None,
             user_name=query_user_name,
         ):
-            await query.answer(text="⛔ You are not authorized to answer update prompts.")
+            await query.answer(
+                text=self._telegram_ui_text("update.callback_unauthorized")
+            )
             return
-        await query.answer(text=f"Sent '{answer}' to the update process.")
+        label = self._telegram_ui_text(
+            "update.answer_yes" if answer == "y" else "update.answer_no"
+        )
+        await query.answer(
+            text=self._telegram_ui_text("update.callback_ack", answer=label)
+        )
         # Edit the message to show the choice and remove buttons
-        label = "Yes" if answer == "y" else "No"
         try:
             await query.edit_message_text(
-                text=self.format_message(f"⚕ Update prompt answered: *{label}*"),
+                text=self.format_message(
+                    self._telegram_ui_text("update.callback_answered", answer=label)
+                ),
                 parse_mode=ParseMode.MARKDOWN_V2,
                 reply_markup=None,
             )
