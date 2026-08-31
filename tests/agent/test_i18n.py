@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -91,6 +92,54 @@ def test_default_when_nothing_set(monkeypatch):
     i18n.reset_language_cache()
     monkeypatch.setattr(i18n, "_config_language_cached", lambda: None)
     assert i18n.get_language() == "en"
+
+
+def test_context_local_language_overrides_cached_config(monkeypatch):
+    """A routed profile language wins without mutating process-global state."""
+    monkeypatch.delenv("HERMES_LANGUAGE", raising=False)
+    i18n.reset_language_cache()
+    monkeypatch.setattr(i18n, "_config_language_cached", lambda: "en")
+
+    token = i18n.set_language_scope("ru")
+    try:
+        assert i18n.get_language() == "ru"
+    finally:
+        i18n.reset_language_scope(token)
+
+    assert i18n.get_language() == "en"
+
+
+def test_empty_context_local_language_is_scoped_to_english(monkeypatch):
+    """A profile without display.language must not inherit another profile."""
+    monkeypatch.delenv("HERMES_LANGUAGE", raising=False)
+    i18n.reset_language_cache()
+    monkeypatch.setattr(i18n, "_config_language_cached", lambda: "ru")
+
+    token = i18n.set_language_scope(None)
+    try:
+        assert i18n.get_language() == "en"
+    finally:
+        i18n.reset_language_scope(token)
+
+
+@pytest.mark.asyncio
+async def test_context_local_languages_do_not_cross_contaminate_concurrent_tasks(monkeypatch):
+    """Concurrent multiplex turns retain their own static-UI language."""
+    monkeypatch.delenv("HERMES_LANGUAGE", raising=False)
+    i18n.reset_language_cache()
+    monkeypatch.setattr(i18n, "_config_language_cached", lambda: "en")
+
+    async def read_after_yield(language: str) -> str:
+        token = i18n.set_language_scope(language)
+        try:
+            await asyncio.sleep(0)
+            return i18n.get_language()
+        finally:
+            i18n.reset_language_scope(token)
+
+    assert await asyncio.gather(
+        read_after_yield("ru"), read_after_yield("en")
+    ) == ["ru", "en"]
 
 
 # ---------------------------------------------------------------------------

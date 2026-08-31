@@ -894,9 +894,55 @@ def _format_exec_approval_fallback(
     allow_permanent: bool = True,
     allow_session: bool = True,
     smart_denied: bool = False,
+    platform: Optional["Platform"] = None,
 ) -> str:
-    """Render the text fallback from approval capabilities, not platform names."""
+    """Render the text fallback from approval capabilities, not platform names.
+
+    Telegram gets localized UI chrome when its native approval card cannot be
+    sent. Other platforms retain the existing byte-compatible fallback.
+    """
     cmd_preview = command[:200] + "..." if len(command) > 200 else command
+    if platform == Platform.TELEGRAM:
+        heading = t(
+            "telegram_ui.approval.fallback_smart_heading"
+            if smart_denied
+            else "telegram_ui.approval.fallback_heading"
+        )
+        choices = [
+            t(
+                "telegram_ui.approval.fallback_once",
+                prefix=command_prefix,
+            )
+        ]
+        if not smart_denied and allow_session:
+            choices.append(
+                t(
+                    "telegram_ui.approval.fallback_session",
+                    prefix=command_prefix,
+                )
+            )
+            if allow_permanent:
+                choices.append(
+                    t(
+                        "telegram_ui.approval.fallback_always",
+                        prefix=command_prefix,
+                    )
+                )
+        choices.append(
+            t(
+                "telegram_ui.approval.fallback_deny",
+                prefix=command_prefix,
+            )
+        )
+        return t(
+            "telegram_ui.approval.fallback_body",
+            heading=heading,
+            command=cmd_preview,
+            reason=description,
+            choices=", ".join(choices[:-1]),
+            last=choices[-1],
+        )
+
     heading = "⚠️ **Dangerous command requires approval:**"
     if smart_denied:
         heading = "⚠️ **Smart DENY — owner override for one operation:**"
@@ -2546,7 +2592,7 @@ async def _reclaim_stale(runner: object) -> None:
 def _profile_runtime_scope(profile_home: "Path"):
     """Scope config/skills/memory AND credentials to a profile for one turn.
 
-    Combines the two seams the multiplexer needs:
+    Combines the three seams the multiplexer needs:
       1. ``set_hermes_home_override`` — redirects ``get_hermes_home()`` (config,
          skills, memory, SOUL, sessions) to the profile's home. Contextvar, so
          it propagates into the agent worker thread via ``copy_context()``.
@@ -2554,6 +2600,8 @@ def _profile_runtime_scope(profile_home: "Path"):
          authoritative credential source, so ``get_secret`` reads this profile's
          keys and never the process-global ``os.environ`` (which in a
          multiplexer may hold another profile's values).
+      3. ``set_language_scope`` — keeps static Hermes UI localization tied to
+         the routed profile instead of the process-global config-language cache.
 
     Only used on the multiplexed inbound path. Single-profile gateways never
     enter this scope, so their behavior is unchanged. Loading the profile's
@@ -2568,13 +2616,20 @@ def _profile_runtime_scope(profile_home: "Path"):
         reset_secret_scope,
     )
     from hermes_cli.env_loader import hydrate_profile_secret_sources
+    from agent.i18n import (
+        get_config_language,
+        reset_language_scope,
+        set_language_scope,
+    )
 
     home_token = set_hermes_home_override(str(profile_home))
     hydrate_profile_secret_sources(Path(profile_home))
     secret_token = set_secret_scope(build_profile_secret_scope(Path(profile_home)))
+    language_token = set_language_scope(get_config_language())
     try:
         yield
     finally:
+        reset_language_scope(language_token)
         reset_secret_scope(secret_token)
         reset_hermes_home_override(home_token)
 
@@ -6738,6 +6793,7 @@ class TurnRunner:
                 allow_permanent=approval_data.get("allow_permanent", True),
                 allow_session=approval_data.get("allow_session", True),
                 smart_denied=approval_data.get("smart_denied", False),
+                platform=getattr(ctx._status_adapter, "platform", None),
             )
             try:
                 # Mark as approval prompt so WeCom routes through control lane
@@ -25469,15 +25525,23 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return result
 
         _p = self._typed_command_prefix_for(event.source.platform)
-        prompt_message = (
-            f"⚠️ **Confirm /{command}**\n\n"
-            f"{detail}\n\n"
-            "Choose:\n"
-            "• **Approve Once** — proceed this time only\n"
-            "• **Always Approve** — proceed and silence this prompt permanently\n"
-            "• **Cancel** — keep current conversation\n\n"
-            f"_Text fallback: reply `{_p}approve`, `{_p}always`, or `{_p}cancel`._"
-        )
+        if event.source.platform == Platform.TELEGRAM:
+            prompt_message = t(
+                "telegram_ui.slash_confirm.prompt",
+                command=command,
+                detail=detail,
+                prefix=_p,
+            )
+        else:
+            prompt_message = (
+                f"⚠️ **Confirm /{command}**\n\n"
+                f"{detail}\n\n"
+                "Choose:\n"
+                "• **Approve Once** — proceed this time only\n"
+                "• **Always Approve** — proceed and silence this prompt permanently\n"
+                "• **Cancel** — keep current conversation\n\n"
+                f"_Text fallback: reply `{_p}approve`, `{_p}always`, or `{_p}cancel`._"
+            )
         return await self._request_slash_confirm(
             event=event,
             command=command,
